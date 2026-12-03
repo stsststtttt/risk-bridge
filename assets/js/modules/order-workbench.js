@@ -454,6 +454,120 @@
     U.toast(c.reviewed ? '已标记人工复核（' + U.fmt.dateTime(c.reviewed.at) + '）' : '已撤销复核标记', c.reviewed ? 'ok' : 'info');
   }
 
+  /* ---------------- 处置记录（第五优先级，localStorage 持久化） ---------------- */
+  const DISPATCH_KEY = 'rb_dispatch_v1';
+  let dispatchRecords = [];
+  try {
+    const rawD = localStorage.getItem(DISPATCH_KEY);
+    dispatchRecords = rawD ? JSON.parse(rawD) : [];
+  } catch (e) { dispatchRecords = []; }
+  if (!Array.isArray(dispatchRecords)) dispatchRecords = [];
+
+  function saveDispatch() {
+    try { localStorage.setItem(DISPATCH_KEY, JSON.stringify(dispatchRecords.slice(-200))); } catch (e) { /* 隐私模式忽略 */ }
+  }
+  function stampNow() {
+    const d = new Date();
+    const p = (x) => String(x).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+  const SHORT_ADVICE = { docs: '暂缓出运', fx: '锁定汇率', logistics: '评估替代航线', policy: '核对政策合规' };
+  function shortAdvice(rec) {
+    const ranked = S.AGENTS.map((a) => ({ key: a.key, v: Number((rec.scores || {})[a.key]) || 0 })).sort((x, y) => y.v - x.v);
+    return SHORT_ADVICE[ranked[0].key] || '按建议推进整改';
+  }
+  function addDispatch(orderNo, text) {
+    dispatchRecords.push({ orderNo: orderNo, at: stampNow(), text: text });
+    saveDispatch();
+    renderRecords();
+  }
+  function renderRecords() {
+    const host = U.$('#orderRecords');
+    const cnt = U.$('#orderRecordCount');
+    if (cnt) cnt.textContent = dispatchRecords.length + ' 条';
+    if (!host) return;
+    if (!dispatchRecords.length) {
+      host.innerHTML = '<div class="empty-mini">采纳建议后，这里生成带时间戳的处置记录。</div>';
+      return;
+    }
+    host.innerHTML = dispatchRecords.slice().reverse().map((x) =>
+      '<div class="record-line"><span class="rec-time">[' + U.escape(x.at) + ']</span>' +
+      '<span class="rec-no">' + U.escape(x.orderNo) + '</span>' +
+      '<span class="rec-text">' + U.escape(x.text) + '</span></div>').join('');
+  }
+  function currentRec() {
+    if (!lastScan || !lastScan.order) return null;
+    return RB.orderStore.findByNo(lastScan.order.orderNo) || null;
+  }
+  function updateCollabPanel(scan) {
+    const panel = U.$('#orderCollab');
+    if (!panel) return;
+    const rec = scan && scan.order ? (RB.orderStore.findByNo(scan.order.orderNo) || null) : null;
+    if (!rec || Number(rec.total) < 70) { panel.hidden = true; return; }
+    panel.hidden = false;
+    const c = collabOf(rec.orderNo);
+    const st = U.$('#orderHumanStatus');
+    if (st) st.textContent = c.reviewed ? '人工介入中' : (c.adopted ? '已采纳 · 待人工决策' : '待处置');
+    const adopt = U.$('#orderAdoptBtn');
+    if (adopt) adopt.textContent = c.adopted ? '撤销采纳' : '采纳建议·生成工单';
+    const review = U.$('#orderReviewBtn');
+    if (review) review.textContent = c.reviewed ? '撤销复核' : '人工复核·标记为已评估';
+  }
+  function adoptCurrent() {
+    const rec = currentRec();
+    if (!rec) return;
+    const before = !!collabOf(rec.orderNo).adopted;
+    toggleAdopt(rec);
+    addDispatch(rec.orderNo, before ? '已撤销采纳' : '已采纳建议，' + shortAdvice(rec));
+    updateCollabPanel(lastScan);
+  }
+  function reviewCurrent() {
+    const rec = currentRec();
+    if (!rec) return;
+    const before = !!collabOf(rec.orderNo).reviewed;
+    toggleReview(rec);
+    if (!before) addDispatch(rec.orderNo, '人工复核：状态更新为「人工介入中」');
+    updateCollabPanel(lastScan);
+  }
+
+  /* ---------------- 导出 Markdown 报告（第六优先级，原生 Blob，无第三方库） ---------------- */
+  function exportOrderMarkdown(rec) {
+    if (!rec) return;
+    const lv = S.level(rec.total);
+    const conf = rec.confidence || { docs: 1, fx: 1, logistics: 1, policy: 1 };
+    const eff = S.effectiveWeights(conf);
+    const sc = rec.scores || {};
+    const rows = S.AGENTS.map((a) => {
+      const s = sc[a.key] == null ? '—' : sc[a.key];
+      const w = Math.round((eff[a.key] || 0) * 100);
+      const c = sc[a.key] == null ? 0 : Math.round(sc[a.key] * (eff[a.key] || 0) * 10) / 10;
+      return '| ' + a.short + ' | ' + s + ' | ' + w + '% | ' + c + ' |';
+    }).join('\n');
+    const advice = ['docs', 'fx', 'logistics', 'policy'].map((k, i) =>
+      (i + 1) + '. ' + (BREAKDOWN_ADVICE[k] ? BREAKDOWN_ADVICE[k].full : ''));
+    const md = '# RiskBridge 风险评估报告\n\n' +
+      '订单号：' + rec.orderNo + '    生成时间：' + stampNow() + '\n\n' +
+      '综合风险：' + rec.total + ' 分（' + lv.name + '）\n\n' +
+      '---\n\n' +
+      '## 四维明细\n\n' +
+      '| 维度 | 风险分 | 权重 | 加权贡献 |\n' +
+      '| --- | --- | --- | --- |\n' + rows + '\n\n' +
+      '## 处置建议\n\n' + advice.join('\n') + '\n\n' +
+      '数据源：RiskBridge 内置演示数据集\n\n' +
+      'Zero-Dependency · v1.3\n';
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'RiskBridge-' + rec.orderNo + '-报告.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    U.toast('已导出 Markdown 报告', 'ok');
+  }
+
   function openTicketModal(orderNo) {
     const c = collab[String(orderNo || '').toUpperCase()];
     if (!c || !c.adopted) return;
@@ -559,8 +673,8 @@ const sc = r.scores || {};
           tags.push('<span class="chip chip--soft" title="复核时间 ' + U.fmt.dateTime(c.reviewed.at) + '">已复核</span>');
         }
         const statusCell = tags.length ? tags.join(' ') : '<span class="muted">—</span>';
-        const isHigh = S.level(r.total).key === 'high';
-        const collabBtns = isHigh
+        const eligible = Number(r.total) >= 70;
+        const collabBtns = eligible
           ? '<button class="link-btn" data-collab-adopt="' + U.escape(r.orderNo) + '">' +
               (c.adopted ? '撤销采纳' : '采纳建议·生成工单') + '</button>' +
             '<button class="link-btn" data-collab-review="' + U.escape(r.orderNo) + '">' +
@@ -581,6 +695,7 @@ const sc = r.scores || {};
           '<td class="nowrap">' + statusCell + '</td>' +
           '<td class="nowrap">' +
           '<button class="link-btn" data-view-order="' + U.escape(r.id) + '">查看</button>' +
+          '<button class="link-btn" data-export-md="' + U.escape(r.id) + '">↧ 导出</button>' +
           '<button class="link-btn" data-score-breakdown="' + U.escape(r.id) + '">查看评分构成</button>' +
           collabBtns +
           '<button class="link-btn" data-rescan-order="' + U.escape(r.id) + '">重新扫描</button>' +
@@ -733,6 +848,7 @@ const sc = r.scores || {};
     renderScore(null);
     renderTimeline('receive');
     resetAgentLog();
+        updateCollabPanel(null);
     pushLog('调度', '接收订单 ' + order.orderNo + '，启动四智能体并行扫描');
     pushLog('调度', '单据核验 / 汇率风险 / 物流风险 / 政策合规 Agent 已启用');
     renderAgentLog();
@@ -767,6 +883,7 @@ const sc = r.scores || {};
       const record = RB.orchestrator.save(scan);
       renderLedger();
       syncDashboard(scan, record);
+      updateCollabPanel(scan);
 
       U.toast('订单 ' + order.orderNo + ' 综合风险 ' + scan.total + ' 分（' + scan.level.name + '），已写入台账 ' +
         (record ? record.version : ''), scan.level.key === 'high' ? 'warn' : 'ok', '多智能体扫描完成');
@@ -808,6 +925,7 @@ const sc = r.scores || {};
     renderActions(scan);
     renderTimeline('done', scan);
     setExportEnabled(true, scan);
+    updateCollabPanel(scan);
     U.$$('#agentGrid .agent-card').forEach((card) => {
       const key = card.getAttribute('data-agent');
       const score = rec.scores[key];
@@ -1032,12 +1150,14 @@ const sc = r.scores || {};
       if (e.target.closest('#stepPrev')) setOrderStep(orderStep - 1);
       else if (e.target.closest('#stepNext')) {
         if (orderStep >= 3) { const s = U.$('#orderScanBtn'); if (s) s.focus(); setOrderStep(1);
-        resetAgentLog(); }
+        resetAgentLog();
+        updateCollabPanel(null); }
         else setOrderStep(orderStep + 1);
       }
     });
     setOrderStep(1);
         resetAgentLog();
+        updateCollabPanel(null);
   }
 
   WB.init = function () {
@@ -1054,6 +1174,7 @@ const sc = r.scores || {};
     renderMini();
     renderHeatmap();
     initOrderSteps();
+    renderRecords();
 
     const sample = U.$('#orderSampleBtn');
     if (sample) {
@@ -1068,6 +1189,7 @@ const sc = r.scores || {};
         renderTimeline('idle');
         setOrderStep(1);
         resetAgentLog();
+        updateCollabPanel(null);
         U.toast('已载入示例订单与商业发票文本，可直接扫描', 'ok');
       });
     }
@@ -1085,11 +1207,16 @@ const sc = r.scores || {};
         renderTimeline('idle');
         setOrderStep(1);
         resetAgentLog();
+        updateCollabPanel(null);
       });
     }
 
     const scanBtn = U.$('#orderScanBtn');
     if (scanBtn) scanBtn.addEventListener('click', runScan);
+    const adoptBtn = U.$('#orderAdoptBtn');
+    if (adoptBtn) adoptBtn.addEventListener('click', adoptCurrent);
+    const reviewBtn = U.$('#orderReviewBtn');
+    if (reviewBtn) reviewBtn.addEventListener('click', reviewCurrent);
 
     const exportBtn = U.$('#orderExportBtn');
     if (exportBtn) {
@@ -1131,6 +1258,8 @@ const sc = r.scores || {};
         if (review) { toggleReview(RB.orderStore.findByNo(review.getAttribute('data-collab-review'))); return; }
         const ticket = e.target.closest('[data-ticket]');
         if (ticket) { openTicketModal(ticket.getAttribute('data-ticket')); return; }
+        const exportMd = e.target.closest('[data-export-md]');
+        if (exportMd) { exportOrderMarkdown(RB.orderStore.findById(exportMd.getAttribute('data-export-md'))); return; }
         const rescan = e.target.closest('[data-rescan-order]');
         if (rescan) { rescanRecord(rescan.getAttribute('data-rescan-order')); return; }
         const his = e.target.closest('[data-history-order]');
